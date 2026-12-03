@@ -28,26 +28,45 @@ func main() {
 		log.Fatalf("[runner] %s is required (refusing to start unauthenticated)", sandbox.EnvRunnerToken)
 	}
 	addr := envOr("ARTEX_RUNNER_ADDR", sandbox.DefaultRunnerAddr)
-	sock := envOr("DOCKER_SOCK", "/var/run/docker.sock")
-	if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
-		sock = strings.TrimPrefix(dh, "unix://")
-	}
 
-	wsRoot := envOr(sandbox.EnvWorkspaceRoot, sandbox.DefaultWorkspaceRoot)
-	hostWSRoot := envOr("ARTEX_HOST_WORKSPACE_ROOT", wsRoot)
-	auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
-	hostAuditRoot := envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot)
-	backend := sandbox.NewDockerBackend(sandbox.DockerConfig{
-		SocketPath:        sock,
-		WorkerImage:       envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage),
-		ProxyImage:        envOr(sandbox.EnvProxyImage, sandbox.DefaultProxyImage),
-		WorkspaceRoot:     wsRoot,
-		HostWorkspaceRoot: hostWSRoot,
-		AuditRoot:         auditRoot,
-		HostAuditRoot:     hostAuditRoot,
-		TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
-		EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
-	})
+	backendName := strings.ToLower(envOr(sandbox.EnvRunnerBackend, sandbox.BackendDocker))
+	var backend sandbox.Backend
+	switch backendName {
+	case sandbox.BackendK8s, "kubernetes":
+		k8sCfg, err := sandbox.K8sConfigFromEnv()
+		if err != nil {
+			log.Fatalf("[runner] k8s backend config: %v", err)
+		}
+		kb, err := sandbox.NewK8sBackend(k8sCfg)
+		if err != nil {
+			log.Fatalf("[runner] k8s backend init: %v", err)
+		}
+		backend = kb
+		log.Printf("[runner] backend=k8s namespace=%s worker=%s proxy=%s mode=%s", k8sCfg.Namespace, k8sCfg.WorkerImage, k8sCfg.ProxyImage, k8sCfg.ProxyMode)
+	case sandbox.BackendDocker:
+		sock := envOr("DOCKER_SOCK", "/var/run/docker.sock")
+		if dh := strings.TrimSpace(os.Getenv("DOCKER_HOST")); strings.HasPrefix(dh, "unix://") {
+			sock = strings.TrimPrefix(dh, "unix://")
+		}
+		wsRoot := envOr(sandbox.EnvWorkspaceRoot, sandbox.DefaultWorkspaceRoot)
+		hostWSRoot := envOr("ARTEX_HOST_WORKSPACE_ROOT", wsRoot)
+		auditRoot := envOr(sandbox.EnvAuditRoot, sandbox.DefaultAuditRoot)
+		hostAuditRoot := envOr("ARTEX_HOST_AUDIT_ROOT", auditRoot)
+		backend = sandbox.NewDockerBackend(sandbox.DockerConfig{
+			SocketPath:        sock,
+			WorkerImage:       envOr(sandbox.EnvWorkerImage, sandbox.DefaultWorkerImage),
+			ProxyImage:        envOr(sandbox.EnvProxyImage, sandbox.DefaultProxyImage),
+			WorkspaceRoot:     wsRoot,
+			HostWorkspaceRoot: hostWSRoot,
+			AuditRoot:         auditRoot,
+			HostAuditRoot:     hostAuditRoot,
+			TaskNetPrefix:     envOr(sandbox.EnvTaskNetPrefix, sandbox.DefaultTaskNetPrefix),
+			EgressNet:         envOr(sandbox.EnvEgressNet, sandbox.DefaultEgressNet),
+		})
+		log.Printf("[runner] backend=docker socket=%s", sock)
+	default:
+		log.Fatalf("[runner] unknown %s=%q (want %q or %q)", sandbox.EnvRunnerBackend, backendName, sandbox.BackendDocker, sandbox.BackendK8s)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
