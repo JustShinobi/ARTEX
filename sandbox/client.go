@@ -103,6 +103,12 @@ func (c *Client) Exec(ctx context.Context, taskID string, req ExecRequest) (Exec
 	if err := ValidateTaskID(taskID); err != nil {
 		return ExecResponse{}, err
 	}
+	for _, domain := range req.ScopeDomains {
+		if strings.EqualFold(strings.TrimSpace(domain), "wifi.internal") {
+			req.Capabilities = append(req.Capabilities, "wifi")
+			break
+		}
+	}
 	var out ExecResponse
 	err := c.doJSON(ctx, http.MethodPost, "/v1/tasks/"+url.PathEscape(taskID)+"/exec", req, &out)
 	return out, err
