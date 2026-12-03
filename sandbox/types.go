@@ -68,6 +68,10 @@ type ExecRequest struct {
 	Env          map[string]string `json:"env,omitempty"`
 	ScopeDomains []string          `json:"scope_domains,omitempty"`
 	ScopeCIDRs   []string          `json:"scope_cidrs,omitempty"`
+	// Capabilities opts the task into extra worker mounts/egress. The only
+	// capability accepted today is "wifi" (wifi-exec/wifi-cp shims and the RF
+	// sandbox RPC token).
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.

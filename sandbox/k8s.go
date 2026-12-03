@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +49,11 @@ const (
 	EnvK8sProxyMode        = "ARTEX_K8S_PROXY_MODE"
 	EnvK8sKubeconfig       = "ARTEX_K8S_KUBECONFIG"
 	EnvK8sAuditLogPath     = "ARTEX_K8S_AUDIT_LOG_PATH"
+	EnvK8sWifiConfigMap    = "ARTEX_K8S_WIFI_CONFIGMAP"
+	EnvK8sWifiSecret       = "ARTEX_K8S_WIFI_SECRET"
+	EnvK8sWifiNamespace    = "ARTEX_K8S_WIFI_NAMESPACE"
+	EnvK8sWifiPodLabel     = "ARTEX_K8S_WIFI_POD_LABEL"
+	EnvK8sWifiPort         = "ARTEX_K8S_WIFI_PORT"
 
 	K8sProxyModeHybrid = "hybrid"
 	K8sProxyModeProxy  = "proxy"
@@ -60,6 +66,12 @@ const (
 	DefaultK8sWorkspaceSubpath = "tasks"
 	DefaultK8sProxyMode        = K8sProxyModeHybrid
 	DefaultK8sAuditLogPath     = "/audit/egress.jsonl"
+	DefaultK8sWifiConfigMap    = "artex-wifi-cli"
+	DefaultK8sWifiSecret       = "artex-wifi-rpc-auth"
+	DefaultK8sWifiNamespace    = "k3s-prod-artex-wifi"
+	DefaultK8sWifiPodLabelKey  = "app.kubernetes.io/name"
+	DefaultK8sWifiPodLabelVal  = "artex-wifi-sandbox"
+	DefaultK8sWifiPort         = 8790
 )
 
 // K8sConfig configures the Kubernetes sandbox backend.
@@ -75,6 +87,13 @@ type K8sConfig struct {
 	ProxyMode        string
 	Kubeconfig       string
 	AuditLogPath     string
+
+	WifiConfigMap   string
+	WifiSecret      string
+	WifiNamespace   string
+	WifiPodLabelKey string
+	WifiPodLabelVal string
+	WifiPort        int
 
 	WorkerCPURequest    resource.Quantity
 	WorkerCPULimit      resource.Quantity
@@ -114,6 +133,24 @@ func (c K8sConfig) withDefaults() K8sConfig {
 	if c.AuditLogPath == "" {
 		c.AuditLogPath = DefaultK8sAuditLogPath
 	}
+	if c.WifiConfigMap == "" {
+		c.WifiConfigMap = DefaultK8sWifiConfigMap
+	}
+	if c.WifiSecret == "" {
+		c.WifiSecret = DefaultK8sWifiSecret
+	}
+	if c.WifiNamespace == "" {
+		c.WifiNamespace = DefaultK8sWifiNamespace
+	}
+	if c.WifiPodLabelKey == "" {
+		c.WifiPodLabelKey = DefaultK8sWifiPodLabelKey
+	}
+	if c.WifiPodLabelVal == "" {
+		c.WifiPodLabelVal = DefaultK8sWifiPodLabelVal
+	}
+	if c.WifiPort == 0 {
+		c.WifiPort = DefaultK8sWifiPort
+	}
 	if c.WorkerCPURequest.IsZero() {
 		c.WorkerCPURequest = resource.MustParse("100m")
 	}
@@ -150,11 +187,34 @@ func (c K8sConfig) validate() error {
 	if strings.Contains(c.WorkspaceSubpath, "..") || strings.HasPrefix(c.WorkspaceSubpath, "/") {
 		return fmt.Errorf("invalid workspace subpath %q", c.WorkspaceSubpath)
 	}
+	if c.WifiPort <= 0 || c.WifiPort > 65535 {
+		return fmt.Errorf("invalid %s=%d", EnvK8sWifiPort, c.WifiPort)
+	}
+	if strings.TrimSpace(c.WifiPodLabelKey) == "" || strings.TrimSpace(c.WifiPodLabelVal) == "" {
+		return fmt.Errorf("invalid %s=%q", EnvK8sWifiPodLabel, c.WifiPodLabelKey+"="+c.WifiPodLabelVal)
+	}
 	return nil
 }
 
 // K8sConfigFromEnv reads the Kubernetes backend configuration.
 func K8sConfigFromEnv() (K8sConfig, error) {
+	wifiLabel := strings.TrimSpace(os.Getenv(EnvK8sWifiPodLabel))
+	wifiLabelKey, wifiLabelVal := DefaultK8sWifiPodLabelKey, DefaultK8sWifiPodLabelVal
+	if wifiLabel != "" {
+		key, val, ok := strings.Cut(wifiLabel, "=")
+		if !ok || strings.TrimSpace(key) == "" || strings.TrimSpace(val) == "" {
+			return K8sConfig{}, fmt.Errorf("invalid %s=%q (want key=value)", EnvK8sWifiPodLabel, wifiLabel)
+		}
+		wifiLabelKey, wifiLabelVal = strings.TrimSpace(key), strings.TrimSpace(val)
+	}
+	wifiPort := DefaultK8sWifiPort
+	if raw := strings.TrimSpace(os.Getenv(EnvK8sWifiPort)); raw != "" {
+		port, err := strconv.Atoi(raw)
+		if err != nil {
+			return K8sConfig{}, fmt.Errorf("invalid %s=%q: %w", EnvK8sWifiPort, raw, err)
+		}
+		wifiPort = port
+	}
 	cfg := K8sConfig{
 		Namespace:        strings.TrimSpace(os.Getenv(EnvK8sNamespace)),
 		WorkerImage:      strings.TrimSpace(os.Getenv(EnvK8sWorkerImage)),
@@ -167,12 +227,56 @@ func K8sConfigFromEnv() (K8sConfig, error) {
 		ProxyMode:        strings.ToLower(strings.TrimSpace(os.Getenv(EnvK8sProxyMode))),
 		Kubeconfig:       strings.TrimSpace(os.Getenv(EnvK8sKubeconfig)),
 		AuditLogPath:     strings.TrimSpace(os.Getenv(EnvK8sAuditLogPath)),
+		WifiConfigMap:    strings.TrimSpace(os.Getenv(EnvK8sWifiConfigMap)),
+		WifiSecret:       strings.TrimSpace(os.Getenv(EnvK8sWifiSecret)),
+		WifiNamespace:    strings.TrimSpace(os.Getenv(EnvK8sWifiNamespace)),
+		WifiPodLabelKey:  wifiLabelKey,
+		WifiPodLabelVal:  wifiLabelVal,
+		WifiPort:         wifiPort,
 	}
 	cfg = cfg.withDefaults()
 	if err := cfg.validate(); err != nil {
 		return K8sConfig{}, err
 	}
 	return cfg, nil
+}
+
+var allowedCapabilities = map[string]struct{}{"wifi": {}}
+
+func normalizeCapabilities(raw []string) []string {
+	seen := map[string]struct{}{}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		c := strings.ToLower(strings.TrimSpace(item))
+		if c == "" {
+			continue
+		}
+		if _, ok := seen[c]; ok {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func validateCapabilities(caps []string) error {
+	for _, c := range caps {
+		if _, ok := allowedCapabilities[c]; !ok {
+			return fmt.Errorf("unsupported sandbox capability %q", c)
+		}
+	}
+	return nil
+}
+
+func hasCapability(caps []string, want string) bool {
+	for _, c := range caps {
+		if c == want {
+			return true
+		}
+	}
+	return false
 }
 
 type k8sTask struct {
@@ -307,10 +411,14 @@ func (b *K8sBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (
 	if err := ValidateExecRequest(&req); err != nil {
 		return ExecResponse{}, err
 	}
+	caps := normalizeCapabilities(req.Capabilities)
+	if err := validateCapabilities(caps); err != nil {
+		return ExecResponse{}, err
+	}
 	task := b.getOrCreateTask(taskID)
 	task.cleanupMu.Lock()
-	scopeHash := k8sScopeHash(req.ScopeDomains, req.ScopeCIDRs, b.cfg.ProxyMode)
-	if err := b.ensureTask(ctx, task, scopeHash, req.ScopeDomains, req.ScopeCIDRs); err != nil {
+	scopeHash := k8sScopeHash(req.ScopeDomains, req.ScopeCIDRs, b.cfg.ProxyMode, caps)
+	if err := b.ensureTask(ctx, task, scopeHash, req.ScopeDomains, req.ScopeCIDRs, caps); err != nil {
 		task.cleanupMu.Unlock()
 		return ExecResponse{}, err
 	}

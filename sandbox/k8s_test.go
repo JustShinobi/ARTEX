@@ -43,7 +43,7 @@ func TestK8sConfigFromEnvDefaults(t *testing.T) {
 
 func TestK8sBuildWorkerPod(t *testing.T) {
 	cfg := testK8sConfig().withDefaults()
-	pod := buildWorkerPod(cfg, "42", "node-a")
+	pod := buildWorkerPod(cfg, "42", "node-a", false)
 	if pod.Name != "artex-worker-42" || pod.Namespace != "artex-test" {
 		t.Fatalf("unexpected pod name/namespace: %s/%s", pod.Namespace, pod.Name)
 	}
@@ -91,7 +91,7 @@ func TestK8sBuildProxy(t *testing.T) {
 
 func TestK8sWorkerNetworkPolicyModes(t *testing.T) {
 	cfg := testK8sConfig().withDefaults()
-	hybrid := buildWorkerNetworkPolicy(cfg, "42", []string{"192.168.1.1/32", "10.0.0.0/8", "bad-cidr"})
+	hybrid := buildWorkerNetworkPolicy(cfg, "42", []string{"192.168.1.1/32", "10.0.0.0/8", "bad-cidr"}, false)
 	if len(hybrid.Spec.Egress) != 4 {
 		t.Fatalf("hybrid egress rules = %d, want 4 (dns + proxy + 2 cidrs)", len(hybrid.Spec.Egress))
 	}
@@ -112,29 +112,29 @@ func TestK8sWorkerNetworkPolicyModes(t *testing.T) {
 
 	proxyOnly := testK8sConfig()
 	proxyOnly.ProxyMode = K8sProxyModeProxy
-	proxyPolicy := buildWorkerNetworkPolicy(proxyOnly.withDefaults(), "42", []string{"192.168.1.1/32"})
+	proxyPolicy := buildWorkerNetworkPolicy(proxyOnly.withDefaults(), "42", []string{"192.168.1.1/32"}, false)
 	if len(proxyPolicy.Spec.Egress) != 2 {
 		t.Fatalf("proxy-only egress rules = %d, want 2 (dns + proxy)", len(proxyPolicy.Spec.Egress))
 	}
 
 	direct := testK8sConfig()
 	direct.ProxyMode = K8sProxyModeDirect
-	directPolicy := buildWorkerNetworkPolicy(direct.withDefaults(), "42", []string{"192.168.1.1/32"})
+	directPolicy := buildWorkerNetworkPolicy(direct.withDefaults(), "42", []string{"192.168.1.1/32"}, false)
 	if len(directPolicy.Spec.Egress) != 2 {
 		t.Fatalf("direct egress rules = %d, want 2 (dns + cidr)", len(directPolicy.Spec.Egress))
 	}
-	if envHas(buildWorkerPod(direct.withDefaults(), "42", "").Spec.Containers[0].Env, "HTTP_PROXY", "http://artex-egress-42:3128") {
+	if envHas(buildWorkerPod(direct.withDefaults(), "42", "", false).Spec.Containers[0].Env, "HTTP_PROXY", "http://artex-egress-42:3128") {
 		t.Fatal("direct mode must not set HTTP_PROXY")
 	}
 }
 
 func TestK8sScopeHashStable(t *testing.T) {
-	a := k8sScopeHash([]string{"b.example", "a.example"}, []string{"10.0.0.0/8", "192.168.1.1/32"}, K8sProxyModeHybrid)
-	b := k8sScopeHash([]string{"a.example", "b.example"}, []string{"192.168.1.1/32", "10.0.0.0/8"}, K8sProxyModeHybrid)
+	a := k8sScopeHash([]string{"b.example", "a.example"}, []string{"10.0.0.0/8", "192.168.1.1/32"}, K8sProxyModeHybrid, nil)
+	b := k8sScopeHash([]string{"a.example", "b.example"}, []string{"192.168.1.1/32", "10.0.0.0/8"}, K8sProxyModeHybrid, nil)
 	if a != b {
 		t.Fatalf("scope hash must ignore order: %s != %s", a, b)
 	}
-	c := k8sScopeHash([]string{"a.example"}, []string{"192.168.1.1/32"}, K8sProxyModeProxy)
+	c := k8sScopeHash([]string{"a.example"}, []string{"192.168.1.1/32"}, K8sProxyModeProxy, nil)
 	if a == c {
 		t.Fatal("scope hash must change with mode/scope")
 	}
@@ -169,7 +169,7 @@ func TestK8sBackendRecoverAndDelete(t *testing.T) {
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "artex-worker-42", Namespace: cfg.Namespace, Labels: k8sLabels("42", ComponentWorker)}},
 		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "artex-egress-42", Namespace: cfg.Namespace, Labels: k8sLabels("42", ComponentProxy)}},
 		buildProxyService(cfg, "42"),
-		buildWorkerNetworkPolicy(cfg, "42", []string{"192.168.1.1/32"}),
+		buildWorkerNetworkPolicy(cfg, "42", []string{"192.168.1.1/32"}, false),
 	)
 	b := NewK8sBackendWithClient(cfg, client, nil)
 	n, err := b.Recover(context.Background())
@@ -198,6 +198,60 @@ func TestK8sBackendPing(t *testing.T) {
 	b := NewK8sBackendWithClient(cfg, fake.NewSimpleClientset(), nil)
 	if err := b.Ping(context.Background()); err != nil {
 		t.Fatalf("ping: %v", err)
+	}
+}
+
+func TestK8sWifiCapability(t *testing.T) {
+	cfg := testK8sConfig().withDefaults()
+	pod := buildWorkerPod(cfg, "42", "node-a", true)
+	mounts := map[string]corev1.VolumeMount{}
+	for _, m := range pod.Spec.Containers[0].VolumeMounts {
+		mounts[m.Name] = m
+	}
+	if _, ok := mounts["wifi-cli"]; !ok {
+		t.Fatal("wifi worker must mount the wifi-cli ConfigMap")
+	}
+	if _, ok := mounts["wifi-rpc-auth"]; !ok {
+		t.Fatal("wifi worker must mount the wifi-rpc-auth Secret")
+	}
+	volumes := map[string]corev1.Volume{}
+	for _, v := range pod.Spec.Volumes {
+		volumes[v.Name] = v
+	}
+	if volumes["wifi-cli"].ConfigMap == nil || volumes["wifi-cli"].ConfigMap.Name != cfg.WifiConfigMap {
+		t.Fatalf("wifi-cli volume = %#v", volumes["wifi-cli"])
+	}
+	if volumes["wifi-rpc-auth"].Secret == nil || volumes["wifi-rpc-auth"].Secret.SecretName != cfg.WifiSecret {
+		t.Fatalf("wifi-rpc-auth volume = %#v", volumes["wifi-rpc-auth"])
+	}
+
+	policy := buildWorkerNetworkPolicy(cfg, "42", nil, true)
+	found := false
+	for _, rule := range policy.Spec.Egress {
+		for _, peer := range rule.To {
+			if peer.NamespaceSelector == nil || peer.PodSelector == nil {
+				continue
+			}
+			if peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == cfg.WifiNamespace &&
+				peer.PodSelector.MatchLabels[cfg.WifiPodLabelKey] == cfg.WifiPodLabelVal {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("wifi egress to %s/%s missing: %#v", cfg.WifiNamespace, cfg.WifiPodLabelVal, policy.Spec.Egress)
+	}
+
+	a := k8sScopeHash(nil, nil, K8sProxyModeHybrid, []string{"wifi"})
+	b := k8sScopeHash(nil, nil, K8sProxyModeHybrid, nil)
+	if a == b {
+		t.Fatal("scope hash must change with the wifi capability")
+	}
+	if err := validateCapabilities([]string{"wifi"}); err != nil {
+		t.Fatalf("wifi capability rejected: %v", err)
+	}
+	if err := validateCapabilities([]string{"root"}); err == nil {
+		t.Fatal("unknown capability must be rejected")
 	}
 }
 

@@ -37,6 +37,7 @@ func k8sLabels(taskID, component string) map[string]string {
 
 func boolPtr(v bool) *bool    { return &v }
 func int64Ptr(v int64) *int64 { return &v }
+func int32Ptr(v int32) *int32 { return &v }
 
 func podSecurityContext(withPing bool) *corev1.PodSecurityContext {
 	sc := &corev1.PodSecurityContext{
@@ -183,7 +184,7 @@ func buildProxyPod(cfg K8sConfig, taskID, node string, domains, cidrs []string) 
 	}
 }
 
-func buildWorkerPod(cfg K8sConfig, taskID, node string) *corev1.Pod {
+func buildWorkerPod(cfg K8sConfig, taskID, node string, wifi bool) *corev1.Pod {
 	labels := k8sLabels(taskID, ComponentWorker)
 	env := []corev1.EnvVar{
 		{Name: "PATH", Value: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
@@ -203,6 +204,57 @@ func buildWorkerPod(cfg K8sConfig, taskID, node string) *corev1.Pod {
 			corev1.EnvVar{Name: "https_proxy", Value: proxyURL},
 			corev1.EnvVar{Name: "all_proxy", Value: socksURL},
 			corev1.EnvVar{Name: "no_proxy", Value: "localhost,127.0.0.1"},
+		)
+	}
+	volumeMounts := []corev1.VolumeMount{
+		{Name: "workspace", MountPath: "/workspace", SubPath: cfg.WorkspaceSubpath + "/" + taskID},
+		{Name: "tmp", MountPath: "/tmp"},
+		{Name: "home", MountPath: "/home/exec"},
+	}
+	volumes := []corev1.Volume{
+		{
+			Name: "workspace",
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: cfg.WorkspacePVC},
+			},
+		},
+		{
+			Name: "tmp",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: quantityPtr("512Mi")},
+			},
+		},
+		{
+			Name: "home",
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: quantityPtr("128Mi")},
+			},
+		},
+	}
+	if wifi {
+		volumeMounts = append(volumeMounts,
+			corev1.VolumeMount{Name: "wifi-cli", MountPath: "/usr/local/sbin", ReadOnly: true},
+			corev1.VolumeMount{Name: "wifi-rpc-auth", MountPath: "/etc/artex-wifi", ReadOnly: true},
+		)
+		volumes = append(volumes,
+			corev1.Volume{
+				Name: "wifi-cli",
+				VolumeSource: corev1.VolumeSource{
+					ConfigMap: &corev1.ConfigMapVolumeSource{
+						LocalObjectReference: corev1.LocalObjectReference{Name: cfg.WifiConfigMap},
+						DefaultMode:          int32Ptr(0o555),
+					},
+				},
+			},
+			corev1.Volume{
+				Name: "wifi-rpc-auth",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{
+						SecretName:  cfg.WifiSecret,
+						DefaultMode: int32Ptr(0o440),
+					},
+				},
+			},
 		)
 	}
 	return &corev1.Pod{
@@ -232,37 +284,14 @@ func buildWorkerPod(cfg K8sConfig, taskID, node string) *corev1.Pod {
 					cfg.WorkerMemoryRequest.String(), cfg.WorkerMemoryLimit.String(),
 				),
 				SecurityContext: containerSecurityContext(),
-				VolumeMounts: []corev1.VolumeMount{
-					{Name: "workspace", MountPath: "/workspace", SubPath: cfg.WorkspaceSubpath + "/" + taskID},
-					{Name: "tmp", MountPath: "/tmp"},
-					{Name: "home", MountPath: "/home/exec"},
-				},
+				VolumeMounts:    volumeMounts,
 			}},
-			Volumes: []corev1.Volume{
-				{
-					Name: "workspace",
-					VolumeSource: corev1.VolumeSource{
-						PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: cfg.WorkspacePVC},
-					},
-				},
-				{
-					Name: "tmp",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: quantityPtr("512Mi")},
-					},
-				},
-				{
-					Name: "home",
-					VolumeSource: corev1.VolumeSource{
-						EmptyDir: &corev1.EmptyDirVolumeSource{SizeLimit: quantityPtr("128Mi")},
-					},
-				},
-			},
+			Volumes: volumes,
 		},
 	}
 }
 
-func buildWorkerNetworkPolicy(cfg K8sConfig, taskID string, cidrs []string) *networkingv1.NetworkPolicy {
+func buildWorkerNetworkPolicy(cfg K8sConfig, taskID string, cidrs []string, wifi bool) *networkingv1.NetworkPolicy {
 	labels := k8sLabels(taskID, ComponentWorker)
 	tcp := corev1.ProtocolTCP
 	udp := corev1.ProtocolUDP
@@ -295,6 +324,17 @@ func buildWorkerNetworkPolicy(cfg K8sConfig, taskID string, cidrs []string) *net
 				To: []networkingv1.NetworkPolicyPeer{{IPBlock: &networkingv1.IPBlock{CIDR: raw}}},
 			})
 		}
+	}
+	if wifi {
+		egress = append(egress, networkingv1.NetworkPolicyEgressRule{
+			To: []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": cfg.WifiNamespace}},
+				PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{cfg.WifiPodLabelKey: cfg.WifiPodLabelVal}},
+			}},
+			Ports: []networkingv1.NetworkPolicyPort{
+				{Protocol: &tcp, Port: intstrPtr(int32(cfg.WifiPort))},
+			},
+		})
 	}
 	return &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{
@@ -339,12 +379,14 @@ func normalizeCIDRs(raw []string) []string {
 	return out
 }
 
-func k8sScopeHash(domains, cidrs []string, mode string) string {
+func k8sScopeHash(domains, cidrs []string, mode string, capabilities []string) string {
 	d := append([]string(nil), domains...)
 	c := append([]string(nil), cidrs...)
+	caps := append([]string(nil), capabilities...)
 	sort.Strings(d)
 	sort.Strings(c)
-	sum := sha256.Sum256([]byte(mode + "|" + strings.Join(d, ",") + "|" + strings.Join(c, ",")))
+	sort.Strings(caps)
+	sum := sha256.Sum256([]byte(mode + "|" + strings.Join(d, ",") + "|" + strings.Join(c, ",") + "|" + strings.Join(caps, ",")))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -384,8 +426,12 @@ func k8sExecCommand(req ExecRequest) ([]string, error) {
 	return args, nil
 }
 
-func (b *K8sBackend) ensureTask(ctx context.Context, task *k8sTask, scopeHash string, domains, cidrs []string) error {
+func (b *K8sBackend) ensureTask(ctx context.Context, task *k8sTask, scopeHash string, domains, cidrs, capabilities []string) error {
 	if task.scopeHash != scopeHash {
+		if task.workerPod != "" {
+			_ = b.deletePodAndWait(ctx, task.workerPod)
+			task.workerPod = ""
+		}
 		if task.proxyPod != "" {
 			_ = b.deletePodAndWait(ctx, task.proxyPod)
 			task.proxyPod = ""
@@ -401,6 +447,7 @@ func (b *K8sBackend) ensureTask(ctx context.Context, task *k8sTask, scopeHash st
 		task.scopeHash = scopeHash
 	}
 	node := b.resolveNode(ctx)
+	wifi := hasCapability(capabilities, "wifi")
 	if b.cfg.ProxyMode != K8sProxyModeDirect {
 		svc := buildProxyService(b.cfg, task.taskID)
 		if err := b.ensureService(ctx, svc); err != nil {
@@ -413,12 +460,12 @@ func (b *K8sBackend) ensureTask(ctx context.Context, task *k8sTask, scopeHash st
 		}
 		task.proxyPod = proxy.Name
 	}
-	worker := buildWorkerPod(b.cfg, task.taskID, node)
+	worker := buildWorkerPod(b.cfg, task.taskID, node, wifi)
 	if err := b.ensurePod(ctx, worker, false); err != nil {
 		return err
 	}
 	task.workerPod = worker.Name
-	policy := buildWorkerNetworkPolicy(b.cfg, task.taskID, cidrs)
+	policy := buildWorkerNetworkPolicy(b.cfg, task.taskID, cidrs, wifi)
 	if err := b.ensureNetworkPolicy(ctx, policy); err != nil {
 		return err
 	}
