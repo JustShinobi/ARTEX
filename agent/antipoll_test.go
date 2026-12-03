@@ -70,3 +70,19 @@ func TestPollLoopDetector(t *testing.T) {
 		})
 	}
 }
+
+func TestPollLoopDetectorDisabledViaEnv(t *testing.T) {
+	t.Setenv("ARTEX_POLL_LOOP", "off")
+	d := newPollLoopDetector()
+	if d != nil {
+		t.Fatalf("expected nil pollLoopDetector when ARTEX_POLL_LOOP=off")
+	}
+	for i := 1; i <= 5; i++ {
+		d.onToolUse("p", "WebFetch", `{"url":"https://a.ctf/status"}`)
+		if d.onToolResult("p", `{"ok":true}`, false) {
+			t.Fatalf("expected disabled pollLoopDetector never to trigger")
+		}
+		d.onToolUse("s", "Sleep", `{"seconds":30}`)
+		_ = d.onToolResult("s", "slept", false)
+	}
+}

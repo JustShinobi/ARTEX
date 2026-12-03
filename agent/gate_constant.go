@@ -94,10 +94,22 @@ func (t *ToolSet) isGateConstantStrict() bool {
 	return false
 }
 
+func gateConstantEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_GATE_CONSTANT"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
 func gateConstantThreshold() int {
-	raw := strings.TrimSpace(os.Getenv("ARTEX_GATE_CONSTANT_N"))
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_GATE_CONSTANT_N")))
+	switch raw {
+	case "0", "false", "off", "no":
+		return 0
+	}
 	if raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 2 && n <= 100 {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 2 && n <= 1000 {
 			return n
 		}
 	}
@@ -105,13 +117,21 @@ func gateConstantThreshold() int {
 }
 
 func sweepLoopThreshold() int {
-	n := gateConstantThreshold() + sweepLoopDefaultOffset
-	if raw := strings.TrimSpace(os.Getenv("ARTEX_SWEEP_LOOP_N")); raw != "" {
-		if v, err := strconv.Atoi(raw); err == nil && v >= gateConstantThreshold() && v <= 200 {
+	raw := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SWEEP_LOOP_N")))
+	switch raw {
+	case "0", "false", "off", "no":
+		return 0
+	}
+	base := gateConstantThreshold()
+	if base <= 0 {
+		base = gateConstantDefaultN
+	}
+	if raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= base && v <= 10000 {
 			return v
 		}
 	}
-	return n
+	return base + sweepLoopDefaultOffset
 }
 
 // GateTrafficLookup optionally queries the proxy capture store for exact
@@ -210,11 +230,19 @@ type gateConstantDetector struct {
 }
 
 func newGateConstantDetector(hooks GateConstantHooks) *gateConstantDetector {
+	if !gateConstantEnabled() {
+		return nil
+	}
+	thresh := gateConstantThreshold()
+	sweepThresh := sweepLoopThreshold()
+	if thresh <= 0 && sweepThresh <= 0 {
+		return nil
+	}
 	return &gateConstantDetector{
 		hooks:        hooks,
 		pending:      map[string][]pendingGateProbe{},
-		thresh:       gateConstantThreshold(),
-		sweepThresh:  sweepLoopThreshold(),
+		thresh:       thresh,
+		sweepThresh:  sweepThresh,
 		routes:       map[string]*routeGateState{},
 		recordedKeys: map[string]bool{},
 	}
@@ -602,13 +630,13 @@ func splitOutputPerProbe(output string, probes []pendingGateProbe) []string {
 	return nil
 }
 
-func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputChunk string, hasChunk, isError bool) (recorded *GateConstantRecord, sweepDetected bool) {
+func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputChunk string, hasChunk, isError, multiProbe bool) (recorded *GateConstantRecord, sweepDetected bool) {
 	var status int
 	var length int64
 	var bodyHash string
 	var gotResp bool
 
-	if d.hooks.Traffic != nil {
+	if d.hooks.Traffic != nil && !multiProbe {
 		if st, ln, bh, found, err := d.hooks.Traffic.LatestProbeResponse(p.host, p.path, p.startTS); err == nil && found {
 			if isTransientStatusOrError(st) {
 				d.resetRoute(p.host, p.path)
@@ -652,7 +680,7 @@ func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputCh
 	st.streak++
 
 	distinct := len(st.distinctInputs)
-	if distinct >= d.thresh && st.streak >= d.thresh {
+	if d.thresh > 0 && distinct >= d.thresh && st.streak >= d.thresh {
 		sigKey := fmt.Sprintf("%s\x00%s\x00%d\x00%s", p.host, p.path, status, bodyHash)
 		if !d.recordedKeys[sigKey] {
 			d.recordedKeys[sigKey] = true
@@ -668,7 +696,7 @@ func (d *gateConstantDetector) observeProbeResponse(p pendingGateProbe, outputCh
 			}
 		}
 	}
-	if distinct >= d.sweepThresh && st.streak >= d.sweepThresh {
+	if d.sweepThresh > 0 && distinct >= d.sweepThresh && st.streak >= d.sweepThresh {
 		sweepDetected = true
 	}
 	return recorded, sweepDetected
@@ -684,6 +712,7 @@ func (d *gateConstantDetector) onToolResultMulti(toolUseID, output string, isErr
 		return nil, false
 	}
 	chunks := splitOutputPerProbe(output, probes)
+	multiProbe := len(probes) > 1
 	for i, p := range probes {
 		var chunk string
 		var hasChunk bool
@@ -691,7 +720,7 @@ func (d *gateConstantDetector) onToolResultMulti(toolUseID, output string, isErr
 			chunk = chunks[i]
 			hasChunk = true
 		}
-		rec, sweep := d.observeProbeResponse(p, chunk, hasChunk, isError)
+		rec, sweep := d.observeProbeResponse(p, chunk, hasChunk, isError, multiProbe)
 		if rec != nil {
 			recorded = append(recorded, *rec)
 		}
@@ -835,6 +864,9 @@ func isExplicitlyReadOnlyGateIntent(summary string) bool {
 }
 
 func (t *ToolSet) checkGateConstantIntent(it intentItem) (shadowWarn string, err error) {
+	if !gateConstantEnabled() {
+		return "", nil
+	}
 	strict := t.isGateConstantStrict()
 	isSweep := sweepHintSummaryRe.MatchString(it.Summary)
 	if strict && isSweep && pid(it.HypothesisID) <= 0 && strings.TrimSpace(it.ReopenReason) == "" {
@@ -875,7 +907,7 @@ func (t *ToolSet) checkGateConstantIntent(it intentItem) (shadowWarn string, err
 }
 
 func (t *ToolSet) gateConstantOverview() []map[string]any {
-	if t.ts == nil {
+	if !gateConstantEnabled() || t.ts == nil {
 		return nil
 	}
 	nodes, err := t.ts.ListByKind(db.KindFact, 500)

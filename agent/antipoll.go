@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"os"
 	"regexp"
 	"strings"
 )
@@ -30,7 +31,18 @@ type pollLoopDetector struct {
 	repeats      int
 }
 
+func pollLoopEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_POLL_LOOP"))) {
+	case "0", "false", "off", "no":
+		return false
+	}
+	return true
+}
+
 func newPollLoopDetector() *pollLoopDetector {
+	if !pollLoopEnabled() {
+		return nil
+	}
 	return &pollLoopDetector{pending: map[string]string{}}
 }
 

@@ -233,3 +233,38 @@ func itoa(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestGateConstantAndSweepLoopDisableViaEnv(t *testing.T) {
+	t.Setenv("ARTEX_GATE_CONSTANT", "off")
+	if det := newGateConstantDetector(GateConstantHooks{}); det != nil {
+		t.Fatalf("expected nil detector when ARTEX_GATE_CONSTANT=off, got %+v", det)
+	}
+	var nilDet *gateConstantDetector
+	nilDet.onToolUse("t1", "Bash", `{"command":"curl -s -i https://edge.lab.local/mcp -d '{\"id\":1}'"}`)
+	if recs, sweep := nilDet.onToolResultMulti("t1", "HTTP/1.1 200 OK\r\n\r\nok", false); len(recs) != 0 || sweep {
+		t.Fatalf("expected nil detector no-op, got recs=%+v sweep=%v", recs, sweep)
+	}
+
+	t.Setenv("ARTEX_GATE_CONSTANT", "on")
+	t.Setenv("ARTEX_GATE_CONSTANT_N", "5")
+	t.Setenv("ARTEX_SWEEP_LOOP_N", "0")
+	det := newGateConstantDetector(GateConstantHooks{})
+	if det == nil {
+		t.Fatalf("expected non-nil detector when ARTEX_GATE_CONSTANT=on and ARTEX_SWEEP_LOOP_N=0")
+	}
+	var sawFact bool
+	for i := int64(1); i <= 12; i++ {
+		id := "u" + itoa(i)
+		det.onToolUse(id, "Bash", `{"command":"curl -s -i https://edge.lab.local/mcp -d '{\"n\":`+itoa(i)+`}'"}`)
+		recs, sweep := det.onToolResultMulti(id, "HTTP/1.1 200 OK\r\n\r\n{\"jsonrpc\":\"2.0\"}", false)
+		if len(recs) > 0 {
+			sawFact = true
+		}
+		if sweep {
+			t.Fatalf("expected sweepDetected=false when ARTEX_SWEEP_LOOP_N=0 on probe %d", i)
+		}
+	}
+	if !sawFact {
+		t.Fatalf("expected gate_constant fact still recorded when ARTEX_GATE_CONSTANT=on and ARTEX_SWEEP_LOOP_N=0")
+	}
+}
