@@ -138,6 +138,7 @@ type sharedBrowser struct {
 
 	mu           sync.Mutex
 	cmd          *exec.Cmd
+	regToken     uint64
 	conn         *cdpConn
 	cdpProxy     *cdpProxy
 	profileScope string // isolated per-task / per-session scope
@@ -432,9 +433,13 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 	if err != nil {
 		return err
 	}
+	var regToken uint64
+	if cmd.Process != nil {
+		regToken = registerManagedBrowserPID(cmd.Process.Pid, filepath.Dir(exe))
+	}
 
 	b.mu.Lock()
-	b.cmd, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, conn, scope, proxy, caSPKI
+	b.cmd, b.regToken, b.conn, b.profileScope, b.proxy, b.caSPKI = cmd, regToken, conn, scope, proxy, caSPKI
 	b.pages = map[string]*sbPage{}
 	b.sessions = map[string]string{}
 	b.captcha = map[string]sbCaptcha{}
@@ -445,7 +450,7 @@ func (b *sharedBrowser) launch(ctx context.Context, scope, proxy, caSPKI string)
 		b.stopLocked()
 		return fmt.Errorf("watch browser tabs: %w", err)
 	}
-	go b.watch(cmd, conn, exited)
+	go b.watch(cmd, regToken, conn, exited)
 	go b.captchaLoop(conn)
 	log.Printf("[browser] shared browser up (scope %s, profile %s, pipe=%v)", scope, profileDir, sharedBrowserUsesPipe)
 	return nil
@@ -493,7 +498,7 @@ func waitDevToolsPort(ctx context.Context, profileDir string, exited <-chan stru
 
 // watch clears the state when the browser exits or the connection drops; the next
 // agent browser call (Ensure) starts it again.
-func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct{}) {
+func (b *sharedBrowser) watch(cmd *exec.Cmd, regToken uint64, conn *cdpConn, exited <-chan struct{}) {
 	select {
 	case <-exited:
 	case <-conn.Done():
@@ -502,11 +507,12 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 	conn.Close()
 	if cmd.Process != nil {
 		_ = cmd.Process.Kill()
+		unregisterManagedBrowserPID(cmd.Process.Pid, regToken)
 	}
 	b.mu.Lock()
 	var proxyToClose *cdpProxy
 	if b.conn == conn {
-		b.conn, b.cmd = nil, nil
+		b.conn, b.cmd, b.regToken = nil, nil, 0
 		proxyToClose, b.cdpProxy = b.cdpProxy, nil
 		b.pages = map[string]*sbPage{}
 		b.sessions = map[string]string{}
@@ -527,8 +533,8 @@ func (b *sharedBrowser) watch(cmd *exec.Cmd, conn *cdpConn, exited <-chan struct
 
 func (b *sharedBrowser) stopLocked() {
 	b.mu.Lock()
-	conn, cmd, prx := b.conn, b.cmd, b.cdpProxy
-	b.conn, b.cmd, b.cdpProxy = nil, nil, nil
+	conn, cmd, regToken, prx := b.conn, b.cmd, b.regToken, b.cdpProxy
+	b.conn, b.cmd, b.regToken, b.cdpProxy = nil, nil, 0, nil
 	b.mu.Unlock()
 	if prx != nil {
 		prx.Close()
@@ -539,6 +545,7 @@ func (b *sharedBrowser) stopLocked() {
 	}
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
+		unregisterManagedBrowserPID(cmd.Process.Pid, regToken)
 	}
 }
 

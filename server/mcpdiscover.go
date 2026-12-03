@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -12,6 +14,22 @@ import (
 	"github.com/Autumn-27/norma/mcp"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+type trackedStdioMCPClient struct {
+	mcpClient
+	once sync.Once
+}
+
+func (c *trackedStdioMCPClient) Close() error {
+	err := c.mcpClient.Close()
+	c.once.Do(func() { adjustManagedStdioMCP(-1) })
+	return err
+}
+
+func isPlaywrightMCPServer(command string, args []string) bool {
+	joined := strings.ToLower(command + " " + strings.Join(args, " "))
+	return strings.Contains(joined, "playwright") && strings.Contains(joined, "mcp")
+}
 
 // mcpClient is the shared surface of a connected MCP server (stdio, Streamable HTTP,
 // or legacy SSE),
@@ -29,13 +47,30 @@ func connectMCP(ctx context.Context, m *db.MCPServer, priv ExecPrivilege) (mcpCl
 			return nil, fmt.Errorf("stdio transport is missing a command")
 		}
 		// The stdio command runs as the executor identity (see execpriv.go).
-		command, args, err := execDropCommand(priv, m.Command, jsonStrSlice(m.Args))
+		rawArgs := jsonStrSlice(m.Args)
+		command, args, err := execDropCommand(priv, m.Command, rawArgs)
 		if err != nil {
 			return nil, err
 		}
+		// Track Playwright stdio MCP before spawn so cold-start/initialize is
+		// protected under cgroup pressure; roll back immediately on error.
+		isPlaywright := isPlaywrightMCPServer(m.Command, rawArgs)
+		if isPlaywright {
+			adjustManagedStdioMCP(1)
+		}
 		// The drop shim rebuilds the environment from the allowlist; the configured
 		// variables of the server are named so it keeps them.
-		return mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, jsonStrMap(m.Env)), args...)
+		cl, err := mcp.NewStdioClient(ctx, m.Name, command, withExecKeep(priv, jsonStrMap(m.Env)), args...)
+		if err != nil {
+			if isPlaywright {
+				adjustManagedStdioMCP(-1)
+			}
+			return nil, err
+		}
+		if isPlaywright {
+			return &trackedStdioMCPClient{mcpClient: cl}, nil
+		}
+		return cl, nil
 	case "http":
 		if m.URL == "" {
 			return nil, fmt.Errorf("http transport is missing a URL")
